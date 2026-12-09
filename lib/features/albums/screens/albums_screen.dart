@@ -1,5 +1,6 @@
+import 'dart:async';
 import 'dart:io';
-import 'dart:typed_data';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_manager/photo_manager.dart';
@@ -28,9 +29,16 @@ class AlbumsScreen extends ConsumerStatefulWidget {
 class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
   final ScrollController _scrollController = ScrollController();
 
+  /// Selected device album ids (vault albums are never selectable). Cards and
+  /// the selection app bar listen to it themselves; the screen only rebuilds
+  /// when selection mode starts or ends (empty <-> not empty), as in Gallery.
+  final ValueNotifier<Set<String>> _selection = ValueNotifier(const {});
+  bool _selecting = false;
+
   @override
   void initState() {
     super.initState();
+    _selection.addListener(_onSelectionChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       ref.read(backupProvider.notifier).loadDeviceAlbums();
     });
@@ -38,8 +46,45 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
 
   @override
   void dispose() {
+    _selection.removeListener(_onSelectionChanged);
+    _selection.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  void _onSelectionChanged() {
+    final selecting = _selection.value.isNotEmpty;
+    if (selecting != _selecting && mounted) {
+      setState(() => _selecting = selecting);
+    }
+  }
+
+  void _exitSelection() => _selection.value = const {};
+
+  void _toggle(String id) {
+    final next = Set<String>.of(_selection.value);
+    if (!next.remove(id)) next.add(id);
+    _selection.value = next;
+  }
+
+  void _selectAll() {
+    _selection.value = {
+      for (final a in ref.read(backupProvider).deviceAlbums) a.id,
+    };
+  }
+
+  /// Applies backup on/off to the selected device albums: one batch write and
+  /// (when enabling) one sync, then leaves selection mode.
+  void _applyBackup(bool enabled) {
+    final deviceIds = {
+      for (final a in ref.read(backupProvider).deviceAlbums) a.id,
+    };
+    final ids = _selection.value.intersection(deviceIds);
+    _exitSelection();
+    if (ids.isEmpty) return;
+    unawaited(
+      ref.read(backupProvider.notifier).setAlbumsEnabled(ids, enabled),
+    );
   }
 
   void _scrollToTop() {
@@ -139,36 +184,19 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
     );
   }
 
-  void _deviceAlbumMenu(AssetPathEntity album) {
-    final backup = ref.read(backupProvider);
-    final isEnabled = backup.isEnabled(album.id);
-    showModalBottomSheet(
-      context: context,
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            ListTile(
-              leading: Icon(
-                isEnabled ? Icons.cloud_off_outlined : Icons.cloud_upload_outlined,
-              ),
-              title: Text(isEnabled ? 'Disable backup' : 'Enable backup'),
-              onTap: () {
-                Navigator.pop(ctx);
-                ref.read(backupProvider.notifier).toggleBackup(album);
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
     TvStats.screenBuild('albums');
+    // Every nav-bar tap raises this signal (see MainShell). Leaving the tab
+    // ends the selection: this screen stays alive in the shell's IndexedStack,
+    // and its PopScope would otherwise swallow Back on the other tabs.
     ref.listen(scrollToTopProvider, (prev, next) {
-      if (next != null && next.tabIndex == 1) _scrollToTop();
+      if (next == null) return;
+      if (next.tabIndex == 1) {
+        _scrollToTop();
+      } else if (_selection.value.isNotEmpty) {
+        _exitSelection();
+      }
     });
     // Narrow watches: this tab is kept alive in the IndexedStack, so watching
     // whole providers rebuilt it on every upload/progress tick.
@@ -179,14 +207,32 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
 
     final totalCount = vaultAlbums.length + deviceAlbums.length;
 
-    final topInset = MediaQuery.of(context).padding.top + kToolbarHeight + 8;
+    final topInset = _selecting
+        ? 12.0
+        : MediaQuery.of(context).padding.top + kToolbarHeight + 8;
 
-    return Scaffold(
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _createAlbum,
-        icon: const Icon(Icons.add),
-        label: const Text('New album'),
-      ),
+    return PopScope(
+      canPop: !_selecting,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _exitSelection();
+      },
+      child: Scaffold(
+      appBar: _selecting
+          ? _AlbumSelectionAppBar(
+              selection: _selection,
+              onExit: _exitSelection,
+              onSelectAll: _selectAll,
+              onEnable: () => _applyBackup(true),
+              onDisable: () => _applyBackup(false),
+            )
+          : null,
+      floatingActionButton: _selecting
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: _createAlbum,
+              icon: const Icon(Icons.add),
+              label: const Text('New album'),
+            ),
       body: Stack(
         children: [
           totalCount == 0
@@ -218,10 +264,20 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
                     album: album,
                     hasCloud: enabledIds.contains(album.id),
                     refreshTick: refreshTick,
-                    onTap: () => Navigator.of(context).push(MaterialPageRoute(
-                      builder: (_) => DeviceAlbumDetailScreen(album: album),
-                    )),
-                    onLongPress: () => _deviceAlbumMenu(album),
+                    selection: _selection,
+                    onTap: () {
+                      if (_selection.value.isNotEmpty) {
+                        _toggle(album.id);
+                        return;
+                      }
+                      Navigator.of(context).push(MaterialPageRoute(
+                        builder: (_) => DeviceAlbumDetailScreen(album: album),
+                      ));
+                    },
+                    // Long-press starts selection (or toggles while active);
+                    // the per-album enable/disable sheet stays reachable from
+                    // the album's own screen.
+                    onLongPress: () => _toggle(album.id),
                   );
                 }
                 // Vault albums follow.
@@ -239,9 +295,60 @@ class _AlbumsScreenState extends ConsumerState<AlbumsScreen> {
                 );
                   },
                 ),
-          const FloatingProfileHeader(title: 'Albums'),
+          if (!_selecting) const FloatingProfileHeader(title: 'Albums'),
         ],
       ),
+      ),
+    );
+  }
+}
+
+/// App bar of selection mode. Listens to [selection] itself so the count
+/// follows it without the screen rebuilding.
+class _AlbumSelectionAppBar extends StatelessWidget
+    implements PreferredSizeWidget {
+  const _AlbumSelectionAppBar({
+    required this.selection,
+    required this.onExit,
+    required this.onSelectAll,
+    required this.onEnable,
+    required this.onDisable,
+  });
+
+  final ValueListenable<Set<String>> selection;
+  final VoidCallback onExit;
+  final VoidCallback onSelectAll;
+  final VoidCallback onEnable;
+  final VoidCallback onDisable;
+
+  @override
+  Size get preferredSize => const Size.fromHeight(kToolbarHeight);
+
+  @override
+  Widget build(BuildContext context) {
+    return AppBar(
+      leading: IconButton(icon: const Icon(Icons.close), onPressed: onExit),
+      title: ValueListenableBuilder<Set<String>>(
+        valueListenable: selection,
+        builder: (context, selected, _) => Text('${selected.length} selected'),
+      ),
+      actions: [
+        IconButton(
+          icon: const Icon(Icons.select_all),
+          tooltip: 'Select all',
+          onPressed: onSelectAll,
+        ),
+        IconButton(
+          icon: const Icon(Icons.cloud_upload_outlined),
+          tooltip: 'Enable backup',
+          onPressed: onEnable,
+        ),
+        IconButton(
+          icon: const Icon(Icons.cloud_off_outlined),
+          tooltip: 'Disable backup',
+          onPressed: onDisable,
+        ),
+      ],
     );
   }
 }
@@ -378,12 +485,17 @@ class _DeviceAlbumCard extends StatefulWidget {
     required this.onTap,
     required this.onLongPress,
     required this.refreshTick,
+    required this.selection,
   });
 
   final AssetPathEntity album;
   final bool hasCloud;
   final VoidCallback onTap;
   final VoidCallback onLongPress;
+
+  /// Selected device album ids. The card listens itself and rebuilds only when
+  /// its own membership flips (like Gallery's SelectionScopedTile).
+  final ValueListenable<Set<String>> selection;
 
   /// Bumped by [BackupNotifier.refreshDeviceAlbums] — forces this card to
   /// reload its cover/count even though the album's own id is unchanged.
@@ -396,16 +508,34 @@ class _DeviceAlbumCard extends StatefulWidget {
 class _DeviceAlbumCardState extends State<_DeviceAlbumCard> {
   AssetEntity? _cover;
   int _count = 0;
+  late bool _selected = widget.selection.value.contains(widget.album.id);
 
   @override
   void initState() {
     super.initState();
+    widget.selection.addListener(_onSelection);
     _load();
+  }
+
+  @override
+  void dispose() {
+    widget.selection.removeListener(_onSelection);
+    super.dispose();
+  }
+
+  void _onSelection() {
+    final now = widget.selection.value.contains(widget.album.id);
+    if (now != _selected) setState(() => _selected = now);
   }
 
   @override
   void didUpdateWidget(_DeviceAlbumCard oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.selection != widget.selection) {
+      oldWidget.selection.removeListener(_onSelection);
+      widget.selection.addListener(_onSelection);
+    }
+    _selected = widget.selection.value.contains(widget.album.id);
     if (oldWidget.album.id != widget.album.id ||
         oldWidget.refreshTick != widget.refreshTick) {
       setState(() { _cover = null; _count = 0; });
@@ -459,6 +589,17 @@ class _DeviceAlbumCardState extends State<_DeviceAlbumCard> {
                             color: Color(0xFF2AABEE), size: 14),
                       ),
                     ),
+                  // Selected state: tint + check (top-left, so the backup
+                  // cloud badge on the right stays visible).
+                  if (_selected) ...[
+                    const ColoredBox(color: Color(0x662AABEE)),
+                    const Positioned(
+                      top: 4,
+                      left: 4,
+                      child: Icon(Icons.check_circle,
+                          color: Color(0xFF2AABEE), size: 22),
+                    ),
+                  ],
                 ],
               ),
             ),

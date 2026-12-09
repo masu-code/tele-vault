@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-09
+
+### Added
+- Offline mode:
+  - the app opens in about 1–2 s without a connection, showing the cached index, device photos and stored thumbnails, with an "Offline" badge;
+  - it reconnects automatically when connectivity returns, when the app resumes, and every 60 s.
+- Albums multi-select: long-press to select several device albums, then enable or disable backup for all of them in one action.
+
+### Fixed
+- Opening the app without a connection no longer lands on the login screen. Only a confirmed Telegram auth error on the home DC ends the session.
+- Pasted phone numbers with spaces, NBSP, dashes, parentheses or invisible bidi marks are normalized; a leading "00" becomes "+".
+- A cached index is never shown for a different account on offline or slow starts.
+- A log-out while offline no longer races with the reconnect retry.
+
 ## [0.9.1] - 2026-11-13
 
 ### Added

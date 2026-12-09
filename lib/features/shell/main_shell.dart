@@ -6,6 +6,7 @@ import '../../core/backup/backup_registry.dart';
 import '../../core/backup/transfer_notifications.dart';
 import '../transfer/providers/transfer_queue_provider.dart';
 import '../albums/screens/albums_screen.dart';
+import '../auth/providers/connection_provider.dart';
 import '../backup/providers/backup_provider.dart';
 import '../explorer/providers/index_provider.dart';
 import '../explorer/screens/explorer_screen.dart';
@@ -48,6 +49,10 @@ class _MainShellState extends ConsumerState<MainShell>
   static const _autoUpload = String.fromEnvironment('TV_AUTO_UPLOAD') == '1';
 
   static const _tabs = [GalleryScreen(), AlbumsScreen(), ExplorerScreen()];
+
+  /// Longest the start-up steps after the index load (device albums, the
+  /// system prompts) wait for it to reach Telegram.
+  static const _indexLoadHeadStart = Duration(seconds: 3);
 
   /// Tabs built so far. Albums and Files are only built after their first
   /// selection (so an index change doesn't rebuild three screens while two
@@ -109,7 +114,17 @@ class _MainShellState extends ConsumerState<MainShell>
     _markAlive();
     _aliveTimer = Timer.periodic(_aliveInterval, (_) => _markAlive());
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await ref.read(indexProvider.notifier).load();
+      // The load publishes the on-device cache first; the rest (device
+      // photos above all) must not wait for Telegram. Offline, or on a slow
+      // network, the remote half of the load can take the whole connect
+      // timeout and only then fail (the cache stays, marked stale).
+      final indexLoad = ref.read(indexProvider.notifier).load();
+      if (!ref.read(offlineProvider)) {
+        await Future.any([
+          indexLoad,
+          Future<void>.delayed(_indexLoadHeadStart),
+        ]);
+      }
       // Automatic maintenance (thumbnail packs, capture dates) once synced.
       ref.read(autoMaintenanceBindingProvider);
       await ref.read(backupProvider.notifier).initRegistry();

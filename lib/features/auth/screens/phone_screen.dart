@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../providers/auth_provider.dart';
 import 'otp_screen.dart';
@@ -10,13 +11,55 @@ class PhoneScreen extends ConsumerStatefulWidget {
   ConsumerState<PhoneScreen> createState() => _PhoneScreenState();
 }
 
+/// Invisible characters a phone wraps a copied number in (left-to-right and
+/// embedding marks, isolates, byte order mark, zero-width spaces). Removed as
+/// they arrive, so the field never holds text that looks right but is not.
+final _invisibleFormatChars = RegExp(r'[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]');
+
+/// Shown when the number has too few (or too many) digits to be one.
+const invalidPhoneMessage =
+    "That doesn't look like a full phone number. Include the country code, "
+    'like +1 234 567 8900.';
+
 class _PhoneScreenState extends ConsumerState<PhoneScreen> {
   final _phoneController = TextEditingController();
 
+  /// Set when Send Code was tapped with a number that cannot be one; cleared
+  /// as soon as the field changes.
+  bool _showInvalid = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _phoneController.addListener(_onPhoneChanged);
+  }
+
   @override
   void dispose() {
+    _phoneController.removeListener(_onPhoneChanged);
     _phoneController.dispose();
     super.dispose();
+  }
+
+  /// Rebuilds for the Send Code button's enabled state (typing and pasting
+  /// both land here) and drops a stale validation message.
+  void _onPhoneChanged() {
+    if (!mounted) return;
+    setState(() => _showInvalid = false);
+  }
+
+  /// Any digit at all enables Send Code: spaces, dashes, dots, parentheses or
+  /// a pasted number's hidden characters never keep it disabled.
+  bool get _hasDigits =>
+      AuthNotifier.normalizePhone(_phoneController.text).replaceAll('+', '').isNotEmpty;
+
+  void _submit() {
+    final raw = _phoneController.text;
+    if (!AuthNotifier.isValidPhone(raw)) {
+      setState(() => _showInvalid = true);
+      return;
+    }
+    ref.read(authProvider.notifier).sendCode(AuthNotifier.normalizePhone(raw));
   }
 
   @override
@@ -57,6 +100,13 @@ class _PhoneScreenState extends ConsumerState<PhoneScreen> {
               TextField(
                 controller: _phoneController,
                 keyboardType: TextInputType.phone,
+                inputFormatters: [
+                  FilteringTextInputFormatter.deny(_invisibleFormatChars),
+                ],
+                textInputAction: TextInputAction.done,
+                onSubmitted: (_) {
+                  if (!auth.isLoading && _hasDigits) _submit();
+                },
                 decoration: const InputDecoration(
                   labelText: 'Phone number',
                   hintText: '+1 234 567 8900',
@@ -64,7 +114,10 @@ class _PhoneScreenState extends ConsumerState<PhoneScreen> {
                   border: OutlineInputBorder(),
                 ),
               ),
-              if (auth.error != null) ...[
+              if (_showInvalid) ...[
+                const SizedBox(height: 12),
+                const Text(invalidPhoneMessage, style: TextStyle(color: Colors.redAccent)),
+              ] else if (auth.error != null) ...[
                 const SizedBox(height: 12),
                 Text(auth.error!, style: const TextStyle(color: Colors.redAccent)),
               ],
@@ -72,9 +125,7 @@ class _PhoneScreenState extends ConsumerState<PhoneScreen> {
               SizedBox(
                 width: double.infinity,
                 child: FilledButton(
-                  onPressed: auth.isLoading
-                      ? null
-                      : () => ref.read(authProvider.notifier).sendCode(_phoneController.text.trim()),
+                  onPressed: auth.isLoading || !_hasDigits ? null : _submit,
                   child: auth.isLoading
                       ? const SizedBox(height: 20, width: 20, child: CircularProgressIndicator(strokeWidth: 2))
                       : const Text('Send Code'),

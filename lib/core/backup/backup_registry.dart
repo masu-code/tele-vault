@@ -472,6 +472,28 @@ class BackupRegistry {
     _enabled = next;
   }
 
+  /// Enables or disables every album in [albumIds] with ONE settings write
+  /// (same list semantics as [setAlbumEnabled]: order kept, no duplicates).
+  Future<void> setAlbumsEnabled(
+    Iterable<String> albumIds, {
+    required bool enabled,
+  }) async {
+    final ids = albumIds.toSet();
+    final current = enabledAlbumIds;
+    final List<String> next;
+    if (enabled) {
+      final have = current.toSet();
+      next = [...current, for (final id in ids) if (!have.contains(id)) id];
+    } else {
+      next = current.where((id) => !ids.contains(id)).toList();
+    }
+    if (next.length == current.length) return;
+    final json = jsonEncode(next);
+    await _s.setKvMany({RegistryKeys.enabledAlbums: json});
+    _kv[RegistryKeys.enabledAlbums] = json;
+    _enabled = next;
+  }
+
   /// What the last headless background run did, so a "nothing uploads with the
   /// app closed" report can be diagnosed from inside the app (no logcat): a
   /// stale timestamp means the OS isn't running the task at all (battery

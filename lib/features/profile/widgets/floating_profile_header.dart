@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../../auth/providers/connection_provider.dart';
 import '../../transfer/providers/transfer_queue_provider.dart';
 import '../providers/profile_provider.dart';
 import '../screens/account_sheet.dart';
@@ -27,6 +28,7 @@ class FloatingProfileHeader extends ConsumerWidget {
     // progress tick — drives the small spinning badge on the avatar. Full
     // progress detail lives in AccountSheet, opened by tapping that avatar.
     final isTransferring = ref.watch(transferQueueProvider.select((s) => s.active));
+    final offline = ref.watch(offlineProvider);
     return Positioned(
       top: 0,
       left: 0,
@@ -55,6 +57,7 @@ class FloatingProfileHeader extends ConsumerWidget {
                   overflow: TextOverflow.ellipsis,
                 ),
               ),
+              if (offline) const OfflineBadge(),
               ...actions,
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -110,6 +113,38 @@ class FloatingProfileHeader extends ConsumerWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The small "Offline" hint in the header while Telegram cannot be reached:
+/// the screens keep showing the cached vault and the device's photos, this
+/// only says why nothing new arrives.
+class OfflineBadge extends StatelessWidget {
+  const OfflineBadge({super.key});
+
+  static const label = 'Offline';
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: 'No connection. Showing what is saved on this device.',
+      child: Container(
+        margin: const EdgeInsets.only(left: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+        decoration: BoxDecoration(
+          color: Colors.black38,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: const Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.cloud_off_outlined, size: 14, color: Colors.white70),
+            SizedBox(width: 4),
+            Text(label, style: TextStyle(fontSize: 12, color: Colors.white70)),
+          ],
         ),
       ),
     );

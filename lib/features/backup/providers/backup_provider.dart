@@ -210,6 +210,25 @@ class BackupNotifier extends StateNotifier<BackupState> {
     if (nowEnabled) await syncAlbum(album);
   }
 
+  /// Enables or disables backup for every album in [ids] in ONE settings write
+  /// and one state update (the batch form of [toggleBackup]). When enabling,
+  /// triggers exactly one sync covering all of them.
+  Future<void> setAlbumsEnabled(Set<String> ids, bool enabled) async {
+    if (ids.isEmpty) return;
+    await BackupRegistry.instance.setAlbumsEnabled(ids, enabled: enabled);
+    state = state.copyWith(
+      enabledIds: enabled
+          ? {...state.enabledIds, ...ids}
+          : state.enabledIds.where((e) => !ids.contains(e)).toSet(),
+    );
+    debugPrint('TVWATCH: backup ${enabled ? 'enabled' : 'disabled'} for '
+        'albums=${ids.length}');
+    if (enabled) await syncAlbumIds(ids);
+  }
+
+  /// One sync for the albums with these device ids (see [syncAlbum]).
+  Future<void> syncAlbumIds(Set<String> ids) => _syncAlbums(ids);
+
   /// Runs a backup sync for [album] by handing its pending assets to the
   /// global transfer queue — the SAME queue driven by Gallery's bulk
   /// upload/`uploadAllPending`. This used to run through `BackupService`'s

@@ -19,6 +19,7 @@ import '../../../core/format_utils.dart';
 import '../../../core/local_storage/local_file_service.dart';
 import '../../../core/thumbnail/thumbnail_service.dart';
 import '../../../models/file_item.dart';
+import '../../auth/providers/connection_provider.dart';
 import '../../backup/providers/backup_provider.dart';
 import '../../download/providers/download_provider.dart';
 import '../../explorer/providers/index_provider.dart';
@@ -316,6 +317,26 @@ Widget _loadingPreview({
   );
 }
 
+/// Thrown instead of starting a download that cannot work: the app is
+/// offline and the file is not on this device (no original, no cache copy).
+class _OfflineNotCached implements Exception {
+  const _OfflineNotCached();
+}
+
+/// The viewer's message for a file that needs downloading while offline.
+const offlineViewerMessage =
+    "You're offline. This file isn't saved on this device yet; it will load "
+    'when the connection is back.';
+
+/// [file]'s copy on this device (device original or complete cache file)
+/// when offline, without trying the network; null when online.
+Future<File?> _offlineCopyOf(WidgetRef ref, FileItem file) async {
+  if (!ref.read(offlineProvider)) return null;
+  final ready = await DownloadService.instance.cachedFileFor(file);
+  if (ready == null) throw const _OfflineNotCached();
+  return ready;
+}
+
 /// Short, generic failure state with a Retry button. Never shows the
 /// exception text (it can carry paths or Telegram internals); the thumbnail,
 /// when there is one, stays visible behind it.
@@ -551,6 +572,9 @@ class _CloudImagePageState extends ConsumerState<CloudImagePage>
   File? _local;
   bool _failed = false;
 
+  /// The failure was being offline with the file not on the device.
+  bool _failedOffline = false;
+
   // Owns the PhotoView's controller, the "is zoomed" flag and the double-tap
   // zoom animation. The flag has two jobs: the screen-level
   // ViewerChromeHost's swipe/edge-tap handling stands down while zoomed (a
@@ -573,16 +597,18 @@ class _CloudImagePageState extends ConsumerState<CloudImagePage>
     _load();
   }
 
-  Future<File> _fetchFromCloud() => withInactivityTimeout<File>(
-    _viewerLoadTimeout,
-    (touch) => DownloadService.instance.downloadToCache(
-      widget.file,
-      onProgress: (p) {
-        touch();
-        if (mounted) _progress.value = p;
-      },
-    ),
-  );
+  Future<File> _fetchFromCloud() async =>
+      await _offlineCopyOf(ref, widget.file) ??
+      await withInactivityTimeout<File>(
+        _viewerLoadTimeout,
+        (touch) => DownloadService.instance.downloadToCache(
+          widget.file,
+          onProgress: (p) {
+            touch();
+            if (mounted) _progress.value = p;
+          },
+        ),
+      );
 
   Future<void> _load() async {
     final asset = widget.localAsset;
@@ -597,7 +623,12 @@ class _CloudImagePageState extends ConsumerState<CloudImagePage>
       setState(() => _local = file);
     } catch (e) {
       debugPrint('TVDIAG: viewer cloud image load failed (${_loadFailure(e)})');
-      if (mounted) setState(() => _failed = true);
+      if (mounted) {
+        setState(() {
+          _failed = true;
+          _failedOffline = e is _OfflineNotCached || ref.read(offlineProvider);
+        });
+      }
     }
   }
 
@@ -641,9 +672,13 @@ class _CloudImagePageState extends ConsumerState<CloudImagePage>
         ? null
         : ThumbnailService.instance.cachedLocal(widget.localAsset!.id);
 
+    // Back online: a page that failed for being offline loads by itself.
+    ref.listen<bool>(offlineProvider, (was, offline) {
+      if (was == true && !offline && _failed) _retry();
+    });
     if (_failed) {
       return _errorView(
-        message: 'Could not load this photo.',
+        message: _failedOffline ? offlineViewerMessage : 'Could not load this photo.',
         onRetry: _retry,
         cloudThumb: cloudThumb,
         localThumb: localThumb,
@@ -706,6 +741,9 @@ class _CloudVideoPageState extends ConsumerState<CloudVideoPage> {
   bool _opened = false;
   bool _failed = false;
 
+  /// See [_CloudImagePageState._failedOffline].
+  bool _failedOffline = false;
+
   @override
   void initState() {
     super.initState();
@@ -732,6 +770,7 @@ class _CloudVideoPageState extends ConsumerState<CloudVideoPage> {
     try {
       final file =
           await widget.localAsset?.file ??
+          await _offlineCopyOf(ref, widget.file) ??
           await withInactivityTimeout<File>(
             _viewerLoadTimeout,
             (touch) => DownloadService.instance.downloadToCache(
@@ -754,7 +793,12 @@ class _CloudVideoPageState extends ConsumerState<CloudVideoPage> {
       );
     } catch (e) {
       debugPrint('TVDIAG: viewer cloud video load failed (${_loadFailure(e)})');
-      if (mounted) setState(() => _failed = true);
+      if (mounted) {
+        setState(() {
+          _failed = true;
+          _failedOffline = e is _OfflineNotCached || ref.read(offlineProvider);
+        });
+      }
     }
   }
 
@@ -793,9 +837,12 @@ class _CloudVideoPageState extends ConsumerState<CloudVideoPage> {
     final localThumb = widget.localAsset == null
         ? null
         : ThumbnailService.instance.cachedLocal(widget.localAsset!.id);
+    ref.listen<bool>(offlineProvider, (was, offline) {
+      if (was == true && !offline && _failed && widget.isCurrent) _retry();
+    });
     if (_failed) {
       return _errorView(
-        message: 'Could not load this video.',
+        message: _failedOffline ? offlineViewerMessage : 'Could not load this video.',
         onRetry: _retry,
         cloudThumb: cloudThumb,
         localThumb: localThumb,

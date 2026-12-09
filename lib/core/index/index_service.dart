@@ -51,13 +51,14 @@ class IndexService {
 
   static int? _noAccountKey() => null;
 
-  /// The `AuthorizationKey.id` of this isolate's Telegram session, or null
-  /// when not connected (offline cold start). Ties the cache and the
-  /// synced state to an account.
+  /// The `AuthorizationKey.id` of this isolate's Telegram session — the
+  /// connected one, or the saved key loaded without connecting (offline or
+  /// slow cold start, see [TelegramService.loadSavedSession]) — or null when
+  /// there is no session at all. Ties the cache and the synced state to an
+  /// account.
   static int? _currentAccountKey() {
     try {
-      final s = TelegramService.instance;
-      return s.isConnected ? s.client.authorizationKey.id : null;
+      return TelegramService.instance.sessionKeyId;
     } catch (_) {
       return null;
     }

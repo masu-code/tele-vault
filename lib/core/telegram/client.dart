@@ -42,11 +42,20 @@ class FloodWaitException implements Exception {
 }
 
 /// Server errors that mean this session's authorization key was killed
-/// (logged out from another device, terminated in Telegram's settings).
-/// Only a hint: see [TelegramService.confirmRevocation], which probes before
-/// anything is treated as a revocation, because AUTH_KEY_UNREGISTERED also
-/// shows up as a sporadic one-off that a reconnect cures.
-const _revocationErrors = {'AUTH_KEY_UNREGISTERED', 'SESSION_REVOKED'};
+/// (logged out from another device, terminated in Telegram's settings,
+/// expired, account deactivated). Only a hint: see
+/// [TelegramService.confirmRevocation], which probes before anything is
+/// treated as a revocation, because AUTH_KEY_UNREGISTERED also shows up as a
+/// sporadic one-off that a reconnect cures. Deliberately narrow: a network
+/// error, a timeout or FLOOD_WAIT is never one of these.
+const _revocationErrors = {
+  'AUTH_KEY_UNREGISTERED',
+  'AUTH_KEY_INVALID',
+  'AUTH_KEY_PERM_EMPTY',
+  'SESSION_REVOKED',
+  'SESSION_EXPIRED',
+  'USER_DEACTIVATED',
+};
 
 /// Whether [errorMessage] is one of [_revocationErrors].
 bool isRevocationError(String errorMessage) =>
@@ -112,6 +121,11 @@ class TelegramService {
   }
 
   bool get isConnected => _client != null;
+
+  /// Id of this isolate's session key: the live connection's, else the one
+  /// [loadSavedSession] / the last connect left in memory (offline). Null
+  /// with no session.
+  int? get sessionKeyId => _client?.authorizationKey.id ?? _lastKey?.id;
 
   /// Whether there is a connection worth reusing — connected AND its socket
   /// hasn't been killed underneath us (MIUI does that constantly). Login uses
@@ -809,17 +823,30 @@ class TelegramService {
     await connect(dcId: _dcId, authKey: key);
   }
 
+  /// Loads the saved session (its DC and key) into memory without touching
+  /// the network, so [reconnect] / [call] can bring the connection up later.
+  /// Returns false if there is nothing saved. This is what lets the app start
+  /// offline: a session that could not be reached is still the session.
+  Future<bool> loadSavedSession() async {
+    final saved = await _loadSession();
+    if (saved == null) return false;
+    _dcId = saved.dcId;
+    _lastKey = saved.key;
+    _homeDcId = saved.dcId;
+    return true;
+  }
+
   /// Restores a saved session, reconnecting to its DC with its key. Returns
-  /// false if there is nothing saved.
+  /// false if there is nothing saved. A connect failure (offline) throws, but
+  /// the key stays loaded, so a later [call] reconnects with it.
   Future<bool> restoreSession() async {
     // ignore: avoid_print
     print('TVDIAG: restoreSession() loading session file...');
-    final saved = await _loadSession();
+    final loaded = await loadSavedSession();
     // ignore: avoid_print
-    print('TVDIAG: restoreSession() session loaded: ${saved != null}');
-    if (saved == null) return false;
-    await connect(dcId: saved.dcId, authKey: saved.key);
-    _homeDcId = saved.dcId;
+    print('TVDIAG: restoreSession() session loaded: $loaded');
+    if (!loaded) return false;
+    await connect(dcId: _dcId, authKey: _lastKey);
     return true;
   }
 

@@ -1,13 +1,18 @@
 import 'dart:async';
 import 'dart:io';
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleListener;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:t/t.dart' as t;
 import 'package:tg/tg.dart' as tg;
 import '../../../core/api_credentials_service.dart';
 import '../../../core/telegram/client.dart';
 import '../../../core/telegram/io_socket.dart';
+import '../../explorer/providers/index_provider.dart';
+import '../../profile/providers/profile_provider.dart';
 import '../session_cleanup.dart';
+import 'connection_provider.dart';
 import 'session_cleanup_provider.dart';
 
 /// Shown on the login screen after the server ended the session (logged out
@@ -41,6 +46,12 @@ class AuthState {
   /// [restoring] even starts a session-restore attempt.
   final bool needsApiCredentials;
 
+  /// Signed in, but Telegram cannot be reached right now (no network, DNS or
+  /// connect failures). The session is kept: the app runs from the cached
+  /// index and the device, and reconnects when the network returns. Never
+  /// set by anything but a transport failure (see [AuthNotifier]).
+  final bool offline;
+
   const AuthState({
     this.step = AuthStep.initial,
     this.phoneNumber,
@@ -50,6 +61,7 @@ class AuthState {
     this.error,
     this.restoring = true,
     this.needsApiCredentials = false,
+    this.offline = false,
   });
 
   bool get isAuthenticated => step == AuthStep.authenticated;
@@ -63,6 +75,7 @@ class AuthState {
     String? error,
     bool? restoring,
     bool? needsApiCredentials,
+    bool? offline,
   }) => AuthState(
     step: step ?? this.step,
     phoneNumber: phoneNumber ?? this.phoneNumber,
@@ -72,27 +85,99 @@ class AuthState {
     error: error,
     restoring: restoring ?? this.restoring,
     needsApiCredentials: needsApiCredentials ?? this.needsApiCredentials,
+    offline: offline ?? this.offline,
   );
 }
 
+/// What one check of the saved session found.
+enum SessionCheck {
+  /// Telegram answered: the session works.
+  alive,
+
+  /// Telegram confirmed (through [TelegramService.confirmRevocation]'s probe
+  /// on the home DC) that the session is gone. The only outcome that logs out.
+  dead,
+
+  /// Telegram could not be reached (network, DNS, socket or connect timeout).
+  unreachable,
+
+  /// Telegram answered but did not settle it (FLOOD_WAIT, another error, an
+  /// auth error the probe did not confirm). Treated as signed in and online.
+  inconclusive,
+}
+
+/// The cheap authenticated request a session check makes: the error message
+/// it came back with (null on success) and the user id when it succeeded.
+/// Throws on a transport failure.
+typedef SessionProbe = Future<({String? error, int? userId})> Function();
+
 class AuthNotifier extends StateNotifier<AuthState> {
-  AuthNotifier({SessionCleanup? cleanup})
-      : _cleanup = cleanup ?? SessionCleanup.minimal(),
+  AuthNotifier({
+    SessionCleanup? cleanup,
+    Stream<List<ConnectivityResult>>? connectivityChanges,
+    Future<bool> Function()? hasNetwork,
+    Future<void> Function()? onReconnected,
+    @visibleForTesting SessionProbe? sessionProbe,
+    @visibleForTesting Duration startupNetworkBudget = coldStartNetworkBudget,
+  })  : _cleanup = cleanup ?? SessionCleanup.minimal(),
+        _hasNetwork = hasNetwork ?? _deviceHasNetwork,
+        _reloadAfterReconnect = onReconnected,
+        _probe = sessionProbe ?? _probeSelf,
+        _startupBudget = startupNetworkBudget,
         super(const AuthState()) {
     _listenForRevocation();
+    _listenForConnectivity(connectivityChanges);
     _init();
   }
 
   /// Test-only: starts at [initial] and skips the cold-start session restore,
   /// so widget tests can drive the auth state without touching the network.
   @visibleForTesting
-  AuthNotifier.withoutRestore(AuthState initial, {SessionCleanup? cleanup})
-      : _cleanup = cleanup ?? SessionCleanup.minimal(),
+  AuthNotifier.withoutRestore(
+    AuthState initial, {
+    SessionCleanup? cleanup,
+    Stream<List<ConnectivityResult>>? connectivityChanges,
+    Future<void> Function()? onReconnected,
+    SessionProbe? sessionProbe,
+  })  : _cleanup = cleanup ?? SessionCleanup.minimal(),
+        _hasNetwork = _deviceHasNetwork,
+        _reloadAfterReconnect = onReconnected,
+        _probe = sessionProbe ?? _probeSelf,
+        _startupBudget = coldStartNetworkBudget,
         super(initial) {
     _listenForRevocation();
+    _listenForConnectivity(connectivityChanges);
   }
 
   final SessionCleanup _cleanup;
+
+  /// Longest the cold start waits for Telegram before showing the app. The
+  /// splash never waits on the network beyond this: an offline start goes
+  /// straight to the gallery (cached index, device photos), and a check still
+  /// running carries on in the background.
+  static const coldStartNetworkBudget = Duration(milliseconds: 1500);
+
+  /// How often a signed-in app that is offline tries to reach Telegram again,
+  /// on top of the connectivity and app-resume triggers (a Wi-Fi network that
+  /// regains internet access does not change the connectivity state).
+  static const offlineRetryInterval = Duration(seconds: 60);
+
+  final Future<bool> Function() _hasNetwork;
+  final Future<void> Function()? _reloadAfterReconnect;
+  final SessionProbe _probe;
+  final Duration _startupBudget;
+
+  StreamSubscription<List<ConnectivityResult>>? _connectivitySub;
+  AppLifecycleListener? _lifecycle;
+  Timer? _offlineRetry;
+
+  /// The session check in flight, shared by the cold start, the connectivity
+  /// and resume triggers and the periodic retry.
+  Future<SessionCheck>? _checking;
+
+  /// Telegram answered at least once since the app last was offline (or
+  /// signed in): the next answer after an offline spell reloads the index.
+  bool _online = false;
 
   /// Central revocation handling: [TelegramService] confirms (with a probe)
   /// that the server dropped the session and calls back here.
@@ -100,11 +185,35 @@ class AuthNotifier extends StateNotifier<AuthState> {
     TelegramService.instance.onSessionRevoked = _onSessionRevoked;
   }
 
+  /// Reconnects when the network comes back ([connectivityChanges]) and when
+  /// the app resumes; marks the app offline when the device loses every
+  /// network. Neither ever signs out: only a confirmed revocation does.
+  void _listenForConnectivity(Stream<List<ConnectivityResult>>? changes) {
+    _connectivitySub = changes?.listen(_onConnectivity, onError: (Object _) {});
+    try {
+      _lifecycle = AppLifecycleListener(onResume: () => unawaited(retryConnection()));
+    } catch (_) {
+      // No widgets binding (plain unit tests): no resume trigger.
+    }
+  }
+
+  void _onConnectivity(List<ConnectivityResult> results) {
+    if (_teardown != null || !state.isAuthenticated) return;
+    if (results.every((r) => r == ConnectivityResult.none)) {
+      _setOffline(true);
+      return;
+    }
+    unawaited(retryConnection());
+  }
+
   @override
   void dispose() {
     if (TelegramService.instance.onSessionRevoked == _onSessionRevoked) {
       TelegramService.instance.onSessionRevoked = null;
     }
+    _connectivitySub?.cancel();
+    _lifecycle?.dispose();
+    _offlineRetry?.cancel();
     super.dispose();
   }
 
@@ -130,6 +239,13 @@ class AuthNotifier extends StateNotifier<AuthState> {
   Future<void> _leaveSession({required bool serverSide, String? notice}) {
     final inFlight = _teardown;
     if (inFlight != null) return inFlight;
+    // First, before any await: no reconnect (periodic retry, connectivity,
+    // resume) may reload the index while the cleanup clears it. The
+    // connectivity and resume listeners stay (a later login needs them) but
+    // do nothing while [_teardown] is set or nobody is signed in.
+    _online = false;
+    _offlineRetry?.cancel();
+    _offlineRetry = null;
     final run = () async {
       await _cleanup.run(serverSide: serverSide);
       // restoring:false is what lets the app show the login screen: the
@@ -185,102 +301,219 @@ class AuthNotifier extends StateNotifier<AuthState> {
     state = state.copyWith(needsApiCredentials: false, restoring: false);
   }
 
+  /// Shown on the login screen when the cold start's check confirmed the
+  /// saved session is gone.
+  static const sessionExpiredMessage =
+      'Your Telegram session expired. Please sign in again.';
+
+  /// Cold start. The saved session is loaded from disk (no network) and the
+  /// app opens as signed in whatever the connectivity: offline it runs from
+  /// the cached index and the device, like any gallery. Telegram is asked
+  /// whether the session still works, but the splash waits for the answer at
+  /// most [_startupBudget]; a later answer is applied in the background.
+  ///
+  /// NEVER is the session dropped on a transport failure (no network, DNS,
+  /// socket or connect timeout, airplane mode) or a FLOOD_WAIT: that wiped the
+  /// session file, the index cache and the profile and forced a full re-login
+  /// (phone + OTP + 2FA) because the network was down. Only a revocation that
+  /// [TelegramService.confirmRevocation] confirms on the home DC signs out.
   Future<void> _restoreSavedSession() async {
     state = state.copyWith(isLoading: true);
-    // The first connect can fail because MIUI starves the app of network right
-    // after launch (Doze). Retry a few times. Crucially, NEVER clear the saved
-    // session on a transport failure — that would force a full re-login (phone
-    // + OTP + 2FA) just because the network blinked. The session is only wiped
-    // when the server actually rejects it (handled elsewhere).
-    for (int attempt = 0; attempt < 3; attempt++) {
-      try {
-        debugPrint('TVAUTH: _init attempt $attempt');
-        final restored = await TelegramService.instance.restoreSession();
-        debugPrint('TVAUTH: _init restored=$restored');
-        if (!restored) {
-          state = state.copyWith(step: AuthStep.initial, isLoading: false);
-          return;
-        }
+    bool loaded;
+    try {
+      loaded = await TelegramService.instance.loadSavedSession();
+    } catch (e) {
+      debugPrint('TVAUTH: _init session file unreadable (${e.runtimeType})');
+      loaded = false;
+    }
+    debugPrint('TVAUTH: _init session loaded=$loaded');
+    if (!loaded) {
+      state = state.copyWith(step: AuthStep.initial, isLoading: false);
+      return;
+    }
 
-        // restoreSession only loads the saved key and opens a socket — it
-        // never asks Telegram whether that key is still valid. A key the
-        // server has since invalidated (logged out from another device,
-        // revoked, expired) therefore looked identical to a healthy login:
-        // the app went straight to the main UI and then silently failed
-        // every request, showing an empty gallery and "Could not load
-        // account" with nothing explaining why or offering a way out. One
-        // cheap authenticated call here turns that into an honest
-        // "sign in again".
-        final probe = await _sessionIsAlive();
-        final alive = probe.alive;
-        debugPrint('TVAUTH: _init sessionAlive=$alive');
-        if (alive == false) {
-          // The same local cleanup as a revocation while the app is open
-          // (session, index cache, workers), without the log-out RPC.
-          await _cleanup.run(serverSide: false);
-          state = const AuthState(
-            step: AuthStep.initial,
-            error: 'Your Telegram session expired. Please sign in again.',
-          );
-          return;
-        }
+    final network = _hasNetwork().catchError((Object _) => true);
+    final check = _checkSession();
+    final early = await _withinBudget(check);
+    debugPrint('TVAUTH: _init sessionAlive=${early?.name ?? 'pending'}');
+    if (early == SessionCheck.dead) {
+      // The same local cleanup as a revocation while the app is open
+      // (session, index cache, workers), without the log-out RPC.
+      await _leaveSession(serverSide: false, notice: sessionExpiredMessage);
+      return;
+    }
 
-        // Records which account the backup registry belongs to (first run of
-        // this build) or notices a different one. Best effort: unknown here
-        // means the session continues as the account it already was.
-        await _bindAccount(probe.userId);
-        state = state.copyWith(step: AuthStep.authenticated, isLoading: false);
-        return;
-      } catch (e) {
-        debugPrint('TVAUTH: _init attempt $attempt error: $e');
-        if (attempt < 2) {
-          await Future.delayed(const Duration(seconds: 1));
-          continue;
+    final bool offline;
+    if (early == null) {
+      // Still trying: offline right away when the device has no network at
+      // all, otherwise the background check decides.
+      offline = !await network;
+    } else {
+      offline = early == SessionCheck.unreachable;
+    }
+    if (early == SessionCheck.alive || early == SessionCheck.inconclusive) {
+      _online = true;
+    }
+    state = state.copyWith(
+      step: AuthStep.authenticated,
+      isLoading: false,
+      offline: offline,
+    );
+    if (offline) _setOffline(true);
+    if (early == null) unawaited(check.then(_applyCheck));
+  }
+
+  /// [check]'s result if it arrives within [_startupBudget], else null (it
+  /// keeps running). No timer outlives the wait.
+  Future<SessionCheck?> _withinBudget(Future<SessionCheck> check) {
+    final done = Completer<SessionCheck?>();
+    final timer = Timer(_startupBudget, () {
+      if (!done.isCompleted) done.complete(null);
+    });
+    check.then((r) {
+      timer.cancel();
+      if (!done.isCompleted) done.complete(r);
+    });
+    return done.future;
+  }
+
+  /// Tries to reach Telegram again while signed in and offline (the network
+  /// came back, the app resumed, the periodic retry). Online again: clears
+  /// the offline state and reloads (see [_reloadAfterReconnect]). A confirmed
+  /// revocation signs out; anything else leaves the session alone.
+  Future<void> retryConnection() async {
+    if (_teardown != null || !state.isAuthenticated || !state.offline) return;
+    await _applyCheck(await _checkSession());
+  }
+
+  Future<void> _applyCheck(SessionCheck result) async {
+    if (!mounted || _teardown != null || !state.isAuthenticated) return;
+    debugPrint('TVAUTH: session check ${result.name}');
+    switch (result) {
+      case SessionCheck.dead:
+        // A revocation the probe's handler is already tearing down joins it.
+        await _leaveSession(serverSide: false, notice: sessionExpiredMessage);
+      case SessionCheck.unreachable:
+        _setOffline(true);
+      case SessionCheck.alive:
+      case SessionCheck.inconclusive:
+        _setOffline(false);
+        if (_online) return;
+        _online = true;
+        final reload = _reloadAfterReconnect;
+        if (reload == null || _teardown != null) return;
+        try {
+          await reload();
+        } catch (e) {
+          debugPrint('TVAUTH: reload after reconnect failed (${e.runtimeType})');
         }
-        // Could not connect, but keep the session for a future launch.
-        state = state.copyWith(step: AuthStep.initial, isLoading: false);
-      }
     }
   }
 
-  /// Server errors that mean the saved auth key is genuinely dead —
-  /// reconnecting with the same key can never recover from these, only a
-  /// fresh login can. Deliberately narrow: anything NOT listed here is
-  /// treated as inconclusive and leaves the session alone, because wiping a
-  /// good session over a transient error would force a full re-login (phone
-  /// + OTP + 2FA) for nothing.
-  static const _deadSessionErrors = {
-    'AUTH_KEY_UNREGISTERED',
-    'AUTH_KEY_INVALID',
-    'AUTH_KEY_PERM_EMPTY',
-    'SESSION_REVOKED',
-    'SESSION_EXPIRED',
-    'USER_DEACTIVATED',
-  };
+  void _setOffline(bool offline) {
+    if (!mounted) return;
+    if (offline && _teardown != null) return;
+    if (offline) {
+      _online = false;
+      _offlineRetry ??= Timer.periodic(
+        offlineRetryInterval,
+        (_) => unawaited(retryConnection()),
+      );
+    } else {
+      _offlineRetry?.cancel();
+      _offlineRetry = null;
+    }
+    if (state.offline != offline) {
+      state = state.copyWith(offline: offline, error: state.error);
+    }
+  }
 
-  /// Whether the restored session is actually usable, via one cheap
-  /// authenticated request. `true` = the server accepted it, `false` = the
-  /// server rejected the key itself, `null` = couldn't tell (network
-  /// problem, rate limit, …), which must NOT be treated as a dead session.
-  /// [userId] is the Telegram user id when the server answered.
-  Future<({bool? alive, int? userId})> _sessionIsAlive() async {
+  /// One check of the saved session, shared by concurrent callers: a fresh
+  /// connection on the saved key, then one cheap authenticated request.
+  Future<SessionCheck> _checkSession() {
+    final inFlight = _checking;
+    if (inFlight != null) return inFlight;
+    final run = _runCheck().catchError((Object _) => SessionCheck.inconclusive);
+    _checking = run;
+    run.whenComplete(() {
+      if (identical(_checking, run)) _checking = null;
+    }).ignore();
+    return run;
+  }
+
+  /// Longest one session check may take to connect, and to get its answer.
+  static const _checkTimeout = Duration(seconds: 30);
+
+  Future<SessionCheck> _runCheck() async {
     try {
-      final result = await TelegramService.instance
-          .call((c) => c.users.getFullUser(id: const t.InputUserSelf()))
-          .timeout(const Duration(seconds: 20));
-      final message = result.error?.errorMessage;
-      if (message == null) {
-        final full = result.result;
-        final user = full is t.UsersUserFull ? full.fullUser : null;
-        return (alive: true, userId: user is t.UserFull ? user.id : null);
-      }
-      if (_deadSessionErrors.any(message.startsWith)) {
-        return (alive: false, userId: null);
-      }
-      return (alive: null, userId: null);
+      // Reuses the saved key (never a new handshake) and is shared with any
+      // reconnect [TelegramService.call] starts meanwhile.
+      await TelegramService.instance.reconnect().timeout(_checkTimeout);
     } catch (e) {
-      debugPrint('TVAUTH: _sessionIsAlive inconclusive: ${e.runtimeType}');
-      return (alive: null, userId: null);
+      // Whatever the error: no connection was made, so Telegram said nothing
+      // about the session (tg's own 'connection closed' is a StateError).
+      debugPrint('TVAUTH: session check could not connect (${e.runtimeType})');
+      return SessionCheck.unreachable;
+    }
+    final ({String? error, int? userId}) probe;
+    try {
+      probe = await _probe().timeout(_checkTimeout);
+    } catch (e) {
+      debugPrint('TVAUTH: session check inconclusive (${e.runtimeType})');
+      return isNetworkError(e) ? SessionCheck.unreachable : SessionCheck.inconclusive;
+    }
+    final error = probe.error;
+    if (error == null) {
+      // Records which account the backup registry belongs to (first run of
+      // this build) or notices a different one. Best effort.
+      await _bindAccount(probe.userId);
+      return SessionCheck.alive;
+    }
+    if (!isRevocationError(error)) return SessionCheck.inconclusive;
+    // Only a hint: AUTH_KEY_UNREGISTERED also shows up as a one-off. The
+    // probe confirms it on the home DC over a fresh connection, and treats an
+    // offline / flooded / other answer as not confirmed.
+    bool confirmed;
+    try {
+      confirmed = await TelegramService.instance.confirmRevocation();
+    } catch (e) {
+      confirmed = false;
+    }
+    return confirmed ? SessionCheck.dead : SessionCheck.inconclusive;
+  }
+
+  /// Transport failures: the network is down or Telegram is unreachable.
+  /// They say nothing about the session and never sign out.
+  @visibleForTesting
+  static bool isNetworkError(Object e) =>
+      e is SocketException ||
+      e is SocketDeadException ||
+      e is TimeoutException ||
+      e is OSError ||
+      e is HandshakeException ||
+      // tg fails every pending call with this when the socket closes.
+      (e is StateError && e.message.contains('connection closed'));
+
+  /// The real [SessionProbe]: `users.getFullUser` for self.
+  static Future<({String? error, int? userId})> _probeSelf() async {
+    final result = await TelegramService.instance
+        .call((c) => c.users.getFullUser(id: const t.InputUserSelf()));
+    final message = result.error?.errorMessage;
+    if (message != null) return (error: message, userId: null);
+    final full = result.result;
+    final user = full is t.UsersUserFull ? full.fullUser : null;
+    return (error: null, userId: user is t.UserFull ? user.id : null);
+  }
+
+  /// Whether the device has any network at all (Wi-Fi, mobile, ethernet,
+  /// VPN...). Unknown counts as yes: this only decides how early the offline
+  /// badge shows, never the session.
+  static Future<bool> _deviceHasNetwork() async {
+    try {
+      final results = await Connectivity().checkConnectivity();
+      return results.any((r) => r != ConnectivityResult.none);
+    } catch (_) {
+      return true;
     }
   }
 
@@ -419,14 +652,39 @@ class AuthNotifier extends StateNotifier<AuthState> {
     return '$hoursPart ${remainder}m';
   }
 
-  /// Telegram wants a bare `+<digits>` number. People type spaces, dashes and
-  /// parentheses out of habit, and the server answers PHONE_NUMBER_INVALID
-  /// for those rather than ignoring them, so strip everything that isn't a
-  /// digit or the leading plus before sending.
-  @visibleForTesting
+  /// Telegram wants a bare `+<digits>` number. People type spaces, dashes,
+  /// dots, slashes and parentheses out of habit, and a number pasted from
+  /// another app often carries invisible characters too: non-breaking, thin
+  /// and narrow spaces, and the bidi / format marks (U+200E, U+202A-U+202E,
+  /// U+2066-U+2069, U+FEFF) phones wrap a copied number in. Those used to hide
+  /// the leading "+" from the old check, so a pasted "+58 412 555 1234" went
+  /// out without its country prefix and never got a code. Everything but the
+  /// digits goes; a leading "+" (after any of those characters) or "00"
+  /// becomes a single "+".
   static String normalizePhone(String input) {
-    final digits = input.replaceAll(RegExp(r'[^0-9]'), '');
-    return input.trimLeft().startsWith('+') ? '+$digits' : digits;
+    // Everything but digits and '+' (whitespace of every kind, separators,
+    // invisible format characters).
+    final kept = input.replaceAll(RegExp(r'[^0-9+]'), '');
+    final plus = kept.startsWith('+');
+    final digits = kept.replaceAll('+', '');
+    if (!plus && digits.startsWith('00')) {
+      return '+${digits.substring(2)}';
+    }
+    return plus ? '+$digits' : digits;
+  }
+
+  /// Fewest digits a phone number with its country code can have.
+  static const minPhoneDigits = 7;
+
+  /// Most digits an E.164 number can have.
+  static const maxPhoneDigits = 15;
+
+  /// Whether [input], once [normalizePhone]d, has a plausible digit count.
+  /// Only a truly invalid number (too short or too long) fails: formatting
+  /// never does.
+  static bool isValidPhone(String input) {
+    final digits = normalizePhone(input).replaceAll('+', '').length;
+    return digits >= minPhoneDigits && digits <= maxPhoneDigits;
   }
 
   Future<void> sendCode(String rawPhoneNumber) async {
@@ -603,6 +861,23 @@ class AuthNotifier extends StateNotifier<AuthState> {
   }
 }
 
-final authProvider = StateNotifierProvider<AuthNotifier, AuthState>(
-  (ref) => AuthNotifier(cleanup: ref.read(sessionCleanupProvider)),
-);
+final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
+  final notifier = AuthNotifier(
+    cleanup: ref.read(sessionCleanupProvider),
+    connectivityChanges: Connectivity().onConnectivityChanged,
+    // Back online: the index (and through it the held uploads, see
+    // TransferQueueNotifier) and the profile catch up with Telegram.
+    onReconnected: () async {
+      unawaited(ref.read(indexProvider.notifier).load());
+      unawaited(ref.read(profileProvider.notifier).load());
+    },
+  );
+  // Mirrors AuthState.offline into [offlineProvider] (not fired immediately:
+  // a provider must not change another while it is being built).
+  final removeListener = notifier.addListener(
+    (s) => ref.read(offlineProvider.notifier).state = s.offline,
+    fireImmediately: false,
+  );
+  ref.onDispose(removeListener);
+  return notifier;
+});
