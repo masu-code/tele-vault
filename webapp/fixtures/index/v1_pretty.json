@@ -1,0 +1,125 @@
+{
+  "version": 1,
+  "folders": [
+    {
+      "id": "fold-docs",
+      "name": "Documents",
+      "parent_id": null
+    },
+    {
+      "id": "fold-inv",
+      "name": "Invoices",
+      "parent_id": "fold-docs"
+    },
+    {
+      "id": "fold-uni",
+      "name": "Fotos – ñandú 🦤",
+      "parent_id": null
+    }
+  ],
+  "files": [
+    {
+      "id": "file-a",
+      "name": "IMG_20240105_142233.jpg",
+      "folder_id": null,
+      "total_size": 2345678,
+      "mime_type": "image/jpeg",
+      "created_at": "2026-11-02T18:04:05.123Z",
+      "parts": [
+        {
+          "message_id": 101,
+          "part": 0,
+          "size": 2345678
+        }
+      ],
+      "archived": false,
+      "preview": "th1:X6kJHYYLmZePeHdweqh4dsyP2q/5",
+      "taken_at": 1704464553000
+    },
+    {
+      "id": "file-b",
+      "name": "clip.mp4",
+      "folder_id": "fold-uni",
+      "total_size": 4200000000,
+      "mime_type": "video/mp4",
+      "created_at": "2025-07-01T09:30:00.000250Z",
+      "parts": [
+        {
+          "message_id": 201,
+          "part": 0,
+          "size": 2097152000
+        },
+        {
+          "message_id": 202,
+          "part": 1,
+          "size": 2097152000
+        },
+        {
+          "message_id": 203,
+          "part": 2,
+          "size": 5696000
+        }
+      ],
+      "archived": true
+    },
+    {
+      "id": "file-c",
+      "name": "report \"final\" \\ v2.pdf",
+      "folder_id": "fold-inv",
+      "total_size": 51234,
+      "mime_type": "application/pdf",
+      "created_at": "2023-03-04T05:06:07.000",
+      "parts": [
+        {
+          "message_id": 301,
+          "part": 0,
+          "size": 51234
+        }
+      ],
+      "archived": false,
+      "future_flag": true,
+      "future_obj": {
+        "z": [
+          1,
+          2,
+          3
+        ],
+        "a": null,
+        "nested": {
+          "k": "v"
+        }
+      }
+    }
+  ],
+  "albums": [
+    {
+      "id": "album-1",
+      "name": "Trip",
+      "file_ids": [
+        "file-a",
+        "file-b"
+      ],
+      "created_at": "2025-08-09T10:11:12.000Z"
+    },
+    {
+      "id": "album-2",
+      "name": "Empty",
+      "file_ids": [],
+      "created_at": "2024-02-29T23:59:59.999"
+    }
+  ],
+  "thumb_packs": [
+    {
+      "id": "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab",
+      "message_id": 9001,
+      "count": 2,
+      "size": 12345,
+      "created_at": "2026-11-11T12:30:45.123Z",
+      "v": 1
+    }
+  ],
+  "zz_future_top": {
+    "enabled": false,
+    "list": []
+  }
+}

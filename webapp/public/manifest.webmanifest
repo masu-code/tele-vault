@@ -1,0 +1,14 @@
+{
+  "name": "TeleVault",
+  "short_name": "TeleVault",
+  "description": "Your photos and files, stored in your own Telegram Saved Messages.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#1c1c1e",
+  "icons": [
+    { "src": "/logo.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "any" },
+    { "src": "/icons/icon-1024.png", "type": "image/png", "sizes": "1024x1024", "purpose": "any" }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "toc": {
+    "pack_id": "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab",
+    "created_at": "2026-11-11T12:30:45.123Z",
+    "data_offset": 509,
+    "malformed_entries": 0,
+    "corrupt_ids": [],
+    "entries": [
+      {
+        "id": "thumb-0",
+        "offset": 0,
+        "length": 1238,
+        "width": 80,
+        "height": 60,
+        "crc": 1890908203,
+        "preview": "th1:3AUKFYQHjneqW4eBachnh5WACgNH"
+      },
+      {
+        "id": "thumb-1",
+        "offset": 1238,
+        "length": 1258,
+        "width": 88,
+        "height": 60,
+        "crc": 3175421874,
+        "preview": null
+      },
+      {
+        "id": "thumb-2",
+        "offset": 2496,
+        "length": 1329,
+        "width": 96,
+        "height": 60,
+        "crc": 506147332,
+        "preview": "th1:GZkJHIRNhYqPiHdiqoqrj6lL+g=="
+      },
+      {
+        "id": "thumb-3",
+        "offset": 3825,
+        "length": 1406,
+        "width": 104,
+        "height": 60,
+        "crc": 748453551,
+        "preview": null
+      }
+    ]
+  },
+  "decoded": {
+    "pack_id": "0b1c2d3e-aaaa-4bbb-8ccc-1234567890ab",
+    "created_at": "2026-11-11T12:30:45.123Z",
+    "ids": [
+      "thumb-0",
+      "thumb-2",
+      "thumb-3"
+    ],
+    "corrupt_ids": [
+      "thumb-1"
+    ],
+    "malformed_entries": 0
+  }
+}

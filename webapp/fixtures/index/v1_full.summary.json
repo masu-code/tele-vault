@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "folders": 3,
+  "files": 3,
+  "albums": 2,
+  "thumb_packs": 1,
+  "media_files": 1,
+  "archived_media_files": 1,
+  "extra_keys": [
+    "zz_future_top"
+  ],
+  "file_ids": [
+    "file-a",
+    "file-b",
+    "file-c"
+  ]
+}
