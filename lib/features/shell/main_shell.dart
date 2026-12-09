@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/backup/background_execution_service.dart';
 import '../../core/backup/backup_registry.dart';
 import '../../core/backup/transfer_notifications.dart';
+import '../../core/update/update_provider.dart';
 import '../transfer/providers/transfer_queue_provider.dart';
 import '../albums/screens/albums_screen.dart';
 import '../auth/providers/connection_provider.dart';
@@ -152,6 +153,10 @@ class _MainShellState extends ConsumerState<MainShell>
       // "Could not load account" on screen. didChangeAppLifecycleState
       // retries it on resume if it still failed.
       unawaited(ref.read(profileProvider.notifier).load());
+
+      // Silent, at most once a day, and a no-op unless the build was given a
+      // manifest URL (see core/update/update_check.dart).
+      unawaited(ref.read(updateProvider.notifier).check());
 
       if (_autoUpload) {
         final n = await ref.read(backupProvider.notifier).uploadAllPending();

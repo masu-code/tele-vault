@@ -3,6 +3,14 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  # Backfill or republish an existing tag to Vercel Blob without rebuilding it (the
+  # APKs come from that tag's GitHub Release). Run it from the default branch.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish to Vercel Blob, e.g. v0.9.2"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -12,6 +20,7 @@ env:
 
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -26,7 +35,13 @@ jobs:
             echo "Tag version ($VERSION) does not match pubspec.yaml ($PUBSPEC_VERSION)." >&2
             exit 1
           fi
+          BUILD="$(sed -n 's/^version: *[^+]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -n1)"
+          if [ -z "$BUILD" ]; then
+            echo "No build number (+N) found in the pubspec.yaml version." >&2
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
           case "$VERSION" in
             *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
             *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
@@ -90,11 +105,31 @@ jobs:
             echo "keyPassword=$ANDROID_KEY_PASSWORD"
           } > android/key.properties
 
+      # The in-app update check stays off unless Vercel Blob is configured: the
+      # build only gets the manifest URL when BLOB_READ_WRITE_TOKEN exists. The
+      # app asks the portfolio, which redirects to the store (vercel.json), so
+      # the store can change without breaking installed apps.
       - name: Build split-per-ABI APKs
-        run: flutter build apk --release --split-per-abi
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          TV_UPDATE_MANIFEST_URL: ${{ vars.TV_UPDATE_MANIFEST_URL || 'https://samuel-portfolio-cyan.vercel.app/televault/latest.json' }}
+        run: |
+          DEFINES=()
+          if [ -n "$BLOB_READ_WRITE_TOKEN" ]; then
+            DEFINES+=("--dart-define=TV_UPDATE_MANIFEST_URL=$TV_UPDATE_MANIFEST_URL")
+          fi
+          flutter build apk --release --split-per-abi "${DEFINES[@]}"
 
       - name: Build universal APK
-        run: flutter build apk --release
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          TV_UPDATE_MANIFEST_URL: ${{ vars.TV_UPDATE_MANIFEST_URL || 'https://samuel-portfolio-cyan.vercel.app/televault/latest.json' }}
+        run: |
+          DEFINES=()
+          if [ -n "$BLOB_READ_WRITE_TOKEN" ]; then
+            DEFINES+=("--dart-define=TV_UPDATE_MANIFEST_URL=$TV_UPDATE_MANIFEST_URL")
+          fi
+          flutter build apk --release "${DEFINES[@]}"
 
       - name: Collect artifacts and checksums
         env:
@@ -123,3 +158,154 @@ jobs:
           files: |
             dist/*.apk
             dist/SHA256SUMS.txt
+
+      # Vercel Blob mirror (see tool/release/publish_blob.sh): only the arm64
+      # and armeabi-v7a APKs (Hobby plan: 1 GB storage, 10 GB transfer/month).
+      # Secrets cannot be read in `if:`, so this step turns the token's presence
+      # into an output. Without it the Blob steps are skipped and the release
+      # behaves exactly as before. They run after the GitHub Release so a Blob
+      # problem can never block it.
+      - name: Check Vercel Blob configuration
+        id: blob
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+        run: |
+          if [ -n "$BLOB_READ_WRITE_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Vercel Blob publishing skipped (secret BLOB_READ_WRITE_TOKEN not set)."
+          fi
+
+      - name: Install the Vercel Blob SDK
+        if: steps.blob.outputs.enabled == 'true'
+        run: npm install --prefix "$RUNNER_TEMP/blob-sdk" --no-audit --no-fund @vercel/blob@2
+
+      - name: Publish to Vercel Blob
+        if: steps.blob.outputs.enabled == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_PUBLIC_BASE_URL: ${{ vars.BLOB_PUBLIC_BASE_URL }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          export BLOB_SDK_DIR="$RUNNER_TEMP/blob-sdk"
+          bash tool/release/publish_blob.sh "$VERSION" "$BUILD" "$PRERELEASE" dist release-notes.md
+
+      - name: Verify public download
+        if: steps.blob.outputs.enabled == 'true'
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_PUBLIC_BASE_URL: ${{ vars.BLOB_PUBLIC_BASE_URL }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          BLOB_PUBLIC_BASE_URL="$(BLOB_SDK_DIR="$RUNNER_TEMP/blob-sdk" node tool/release/blob.cjs base)"
+          export BLOB_PUBLIC_BASE_URL
+          bash tool/release/verify_blob.sh "$VERSION" "$BUILD" "$PRERELEASE"
+
+  # Manual only: puts an already-built tag on Vercel Blob (backfill, or
+  # republish after an outage) using the APKs attached to its GitHub Release.
+  republish:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      # Full history so the tag's pubspec.yaml and CHANGELOG.md can be read.
+      # The scripts come from the ref the workflow was started on, because
+      # older tags do not contain tool/release/.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Require Vercel Blob configuration
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+        run: |
+          if [ -z "$BLOB_READ_WRITE_TOKEN" ]; then
+            echo "Vercel Blob is not configured: secret BLOB_READ_WRITE_TOKEN is missing." >&2
+            exit 1
+          fi
+
+      - name: Resolve tag, version and notes
+        id: ver
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid tag: $TAG" >&2
+            exit 1
+          fi
+          git rev-parse --verify --quiet "refs/tags/$TAG" >/dev/null || {
+            echo "Tag $TAG does not exist." >&2
+            exit 1
+          }
+          VERSION="${TAG#v}"
+          git show "refs/tags/$TAG:pubspec.yaml" > tag-pubspec.yaml
+          PUBSPEC_VERSION="$(sed -n 's/^version: *\([^+ ]*\).*/\1/p' tag-pubspec.yaml | head -n1)"
+          if [ "$VERSION" != "$PUBSPEC_VERSION" ]; then
+            echo "Tag version ($VERSION) does not match its pubspec.yaml ($PUBSPEC_VERSION)." >&2
+            exit 1
+          fi
+          BUILD="$(sed -n 's/^version: *[^+]*+\([0-9]*\).*/\1/p' tag-pubspec.yaml | head -n1)"
+          if [ -z "$BUILD" ]; then
+            echo "No build number (+N) found in the pubspec.yaml of $TAG." >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build=$BUILD" >> "$GITHUB_OUTPUT"
+          case "$VERSION" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          # Same extraction as the release job, but from the CHANGELOG at the tag.
+          git show "refs/tags/$TAG:CHANGELOG.md" | awk -v v="$VERSION" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found && /^\[[^]]+\]: / { exit }
+            found { print }
+          ' > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "No CHANGELOG.md section found for version $VERSION at $TAG." >&2
+            exit 1
+          fi
+
+      - name: Download the release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          mkdir -p dist
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" -p '*-arm64-v8a.apk' -p '*-armeabi-v7a.apk' -p 'SHA256SUMS.txt' -D dist
+          # Keep the original publication date when republishing.
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json publishedAt -q .publishedAt > published-at.txt
+          ls -l dist
+
+      - name: Install the Vercel Blob SDK
+        run: npm install --prefix "$RUNNER_TEMP/blob-sdk" --no-audit --no-fund @vercel/blob@2
+
+      - name: Publish to Vercel Blob
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_PUBLIC_BASE_URL: ${{ vars.BLOB_PUBLIC_BASE_URL }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          PUBLISHED_AT="$(cat published-at.txt)"
+          export PUBLISHED_AT BLOB_SDK_DIR="$RUNNER_TEMP/blob-sdk"
+          bash tool/release/publish_blob.sh "$VERSION" "$BUILD" "$PRERELEASE" dist release-notes.md
+
+      - name: Verify public download
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          BLOB_PUBLIC_BASE_URL: ${{ vars.BLOB_PUBLIC_BASE_URL }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          BUILD: ${{ steps.ver.outputs.build }}
+          PRERELEASE: ${{ steps.ver.outputs.prerelease }}
+        run: |
+          BLOB_PUBLIC_BASE_URL="$(BLOB_SDK_DIR="$RUNNER_TEMP/blob-sdk" node tool/release/blob.cjs base)"
+          export BLOB_PUBLIC_BASE_URL
+          bash tool/release/verify_blob.sh "$VERSION" "$BUILD" "$PRERELEASE"

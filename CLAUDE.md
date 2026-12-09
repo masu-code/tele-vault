@@ -81,8 +81,13 @@ MTProto. No server. Each user enters their own `api_id`/`api_hash`
 ## In progress / next
 
 - Planned: make the repo **private**, remove the MIT license, host the landing
-  page inside the owner's portfolio site and the APKs on object storage (e.g.
-  Cloudflare R2) uploaded by the release workflow; stop GitHub Pages.
+  page inside the owner's portfolio site (`/televault/`) and the APKs on
+  **Vercel Blob** (arm64 + armeabi-v7a only, last 3 versions; Hobby plan:
+  1 GB storage, 10 GB transfer/month, blocked 30 days if exceeded), uploaded
+  by `release.yml` via `tool/release/publish_blob.sh` when the secret
+  `BLOB_READ_WRITE_TOKEN` exists. The app's update check reads
+  `<portfolio>/televault/latest.json` (a rewrite to the store), so the store
+  can change without breaking installed apps. Stop GitHub Pages.
 - Idea: a **web/PWA** client. MTProto over WebSocket (`wss`) + WebCrypto/WASM
   crypto is viable; Android-only parts (isolates FFI crypto, WorkManager,
   photo_manager) need web equivalents or are dropped.

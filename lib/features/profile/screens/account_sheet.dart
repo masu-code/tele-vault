@@ -1,8 +1,10 @@
 import 'package:disk_space_plus/disk_space_plus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../../../core/backup/backup_registry.dart';
 import '../../../core/format_utils.dart';
+import '../../../core/update/update_provider.dart';
 import '../../archive/screens/archive_screen.dart';
 import '../../auth/providers/auth_provider.dart';
 import '../../backup/providers/backup_provider.dart';
@@ -62,6 +64,7 @@ class AccountSheet extends ConsumerWidget {
                 ),
               ],
             ),
+            const _UpdateBanner(),
             const SizedBox(height: 20),
             const TransferProgressBar(),
             const SizedBox(height: 12),
@@ -76,6 +79,49 @@ class AccountSheet extends ConsumerWidget {
             const SizedBox(height: 12),
             const LogOutButton(),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+/// "Update available" row, shown only when the update check (see
+/// core/update) found a newer stable build. Tapping opens the download page in
+/// the browser; the app never installs anything itself. The X hides it until a
+/// newer build is published.
+class _UpdateBanner extends ConsumerWidget {
+  const _UpdateBanner();
+
+  Future<void> _open(String url) async {
+    try {
+      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // Best-effort: with no browser handler there is nothing else to try.
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final update = ref.watch(updateProvider.select((s) => s.available));
+    if (update == null) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 16),
+      child: Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF1C1C1E),
+          borderRadius: BorderRadius.circular(14),
+        ),
+        child: ListTile(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+          leading: const Icon(Icons.system_update, color: Color(0xFF2AABEE)),
+          title: const Text('Update available'),
+          subtitle: Text('TeleVault ${update.version} — tap to download'),
+          trailing: IconButton(
+            tooltip: 'Dismiss',
+            icon: const Icon(Icons.close, color: Colors.white54),
+            onPressed: () => ref.read(updateProvider.notifier).dismiss(),
+          ),
+          onTap: () => _open(update.downloadUrl),
         ),
       ),
     );

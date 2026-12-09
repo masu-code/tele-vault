@@ -53,3 +53,6 @@ key.properties
 **/key.properties
 *.jks
 *.keystore
+
+# Local demo photos for screenshot runs (never committed)
+tool/demo/photos/
